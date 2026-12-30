@@ -16,6 +16,7 @@ import html as html_lib
 from datetime import datetime, timedelta
 from aiogram import Bot, Dispatcher, types, F
 from aiogram.filters import Command
+from aiogram.exceptions import TelegramConflictError
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.client.session.middlewares.base import BaseRequestMiddleware
@@ -59,8 +60,9 @@ YOUTUBE_CHANNEL = 'https://youtube.com/@geniushacker29'
 CHANNEL_USERNAME = '@' + UPDATE_CHANNEL.rstrip('/').split('/')[-1]
 
 BASE_DIR = Path(__file__).parent.absolute()
-UPLOAD_BOTS_DIR = BASE_DIR / 'upload_bots'
-IROTECH_DIR = BASE_DIR / 'inf'
+DATA_DIR = Path(os.getenv('DATA_DIR') or BASE_DIR)  # persistent disk ka path yahan dein
+UPLOAD_BOTS_DIR = DATA_DIR / 'upload_bots'
+IROTECH_DIR = DATA_DIR / 'inf'
 DATABASE_PATH = IROTECH_DIR / 'bot_data.db'
 
 FREE_USER_LIMIT = float('inf')
@@ -69,7 +71,7 @@ ADMIN_LIMIT = 999
 OWNER_LIMIT = float('inf')
 
 UPLOAD_BOTS_DIR.mkdir(parents=True, exist_ok=True)
-IROTECH_DIR.mkdir(exist_ok=True)
+IROTECH_DIR.mkdir(parents=True, exist_ok=True)
 
 bot = Bot(token=TOKEN)
 dp = Dispatcher(storage=MemoryStorage())
@@ -336,6 +338,25 @@ class ButtonColors(BaseRequestMiddleware):
 
 bot.session.middleware(ButtonColors())
 
+conflict_warned = False
+
+class ConflictWarning(BaseRequestMiddleware):
+    async def __call__(self, make_request, bot_, method):
+        global conflict_warned
+        try:
+            return await make_request(bot_, method)
+        except TelegramConflictError:
+            if not conflict_warned:
+                conflict_warned = True
+                try:
+                    await bot_.send_message(OWNER_ID, "⚠️ Isi BOT_TOKEN se bot do jagah chal raha hai. "
+                                            "Baaki sab band karein ya BotFather mein token revoke karein.")
+                except Exception:
+                    pass
+            raise
+
+bot.session.middleware(ConflictWarning())
+
 async def ban_guard(handler, event, data):
     u = event.from_user
     if u and u.id not in admin_ids:
@@ -367,9 +388,15 @@ async def phone_gate(handler, event, data):
         await event.answer()
     kb = types.ReplyKeyboardMarkup(keyboard=[[types.KeyboardButton(text="📱 Verify Phone Number", request_contact=True)]],
                                    resize_keyboard=True, one_time_keyboard=True)
-    await bot.send_message(u.id, "🛡 <b>VERIFICATION REQUIRED</b>\n\nBot use karne ke liye ek baar apna number verify karein. "
+    old_prompt = int(setting(f'ask:{u.id}', '0'))
+    if old_prompt:
+        await remove(u.id, old_prompt)
+    if isinstance(event, types.Message) and event.text:
+        await remove(u.id, event.message_id)
+    prompt = await bot.send_message(u.id, "🛡 <b>VERIFICATION REQUIRED</b>\n\nBot use karne ke liye ek baar apna number verify karein. "
                                  "Number save hoga aur admin dekh sakta hai.\n👇 Neeche button dabayein.",
                            reply_markup=kb, parse_mode="HTML")
+    set_setting(f'ask:{u.id}', str(prompt.message_id))
 
 dp.message.outer_middleware(phone_gate)
 dp.callback_query.outer_middleware(phone_gate)
@@ -383,6 +410,7 @@ async def got_contact(m: types.Message, state: FSMContext):
     await remove(m.from_user.id, x.message_id)
     register_user(m.from_user.id)
     await remove(m.from_user.id, m.message_id)
+    await remove(m.from_user.id, int(setting(f'ask:{m.from_user.id}', '0')))
     await show(m.from_user.id, main_text(m.from_user), main_kb(m.from_user.id), logo('home'), fresh=True)
 
 def B(text, data=None, url=None):
@@ -394,26 +422,33 @@ def KB(*rows):
 BACK = [B("🔙 Back", "home")]
 ABACK = [B("🔙 Back", "adm")]
 
+def visible_len(text):
+    return len(html_lib.unescape(re.sub(r'<[^>]+>', '', text)).encode('utf-16-le')) // 2
+
 async def show(uid, text, kb=None, photo=None, fresh=False):
     """Keep exactly one dashboard message in the user's chat."""
     old = int(setting(f'dash:{uid}', '0'))
-    if photo and len(text) > 1000:
+    if photo and visible_len(text) > 1024:
         photo = None
-    if old and not fresh and not photo:
+    if old and not fresh:
         try:
-            await bot.edit_message_text(text=text, chat_id=uid, message_id=old, reply_markup=kb, parse_mode="HTML")
+            if photo:
+                await bot.edit_message_media(media=InputMediaPhoto(media=photo, caption=text, parse_mode="HTML"),
+                                             chat_id=uid, message_id=old, reply_markup=kb)
+                return
+            try:
+                await bot.edit_message_text(text=text, chat_id=uid, message_id=old, reply_markup=kb, parse_mode="HTML")
+            except Exception as e:
+                # dashboard photo wala hai: caption badlo, naya message mat bhejo
+                if 'no text in the message' not in str(e) or visible_len(text) > 1024:
+                    raise
+                await bot.edit_message_caption(chat_id=uid, message_id=old, caption=text,
+                                               reply_markup=kb, parse_mode="HTML")
             return
         except Exception as e:
             if 'not modified' in str(e):
                 return
-    if photo and old and not fresh:
-        try:
-            await bot.edit_message_media(media=InputMediaPhoto(media=photo, caption=text, parse_mode="HTML"),
-                                         chat_id=uid, message_id=old, reply_markup=kb)
-            return
-        except Exception as e:
-            if 'not modified' in str(e):
-                return
+            logger.info(f"Dashboard edit failed, resending: {e}")
     if photo:
         msg = await bot.send_photo(uid, photo, caption=text, reply_markup=kb, parse_mode="HTML")
     else:
@@ -439,7 +474,8 @@ async def use_tapped(c):
 async def say(target, text, kb=None, photo=None):
     uid = target.from_user.id
     if isinstance(target, types.CallbackQuery):
-        await use_tapped(target)
+        if target.data != 'cancel':
+            await use_tapped(target)
         try:
             await target.answer()
         except Exception:
@@ -629,7 +665,8 @@ async def build(c, state: FSMContext):
     await state.clear()
     uid = c.from_user.id
     if bot_count(uid) >= slots(uid):
-        return await c.answer("All slots are used. Delete a bot or upgrade your plan.", show_alert=True)
+        return await say(c, "❌ All slots are used. Delete a bot or upgrade your plan.",
+                         KB([B("📁 My Bots", "mybots"), B("💰 Premium", "premium")], BACK))
     await state.set_state(S.code)
     await say(c, "📤 <b>UPLOAD CODE</b>\n━━━━━━━━━━━━━━━━━━\n\n"
                  "<blockquote>📄 <b>Single File</b>\nEk file bhejo\n(agar saara code ek file mein hai)\n\n"
@@ -792,7 +829,7 @@ def bot_kb(b):
 
 def log_tail(b):
     f = Path(b['path']).parent / 'bot.log'
-    return (f.read_text(errors='ignore')[-2500:] if f.exists() else '') or 'No output yet.'
+    return (f.read_text(errors='ignore')[-700:] if f.exists() else '') or 'No output yet.'
 
 @dp.callback_query(F.data.regexp(r"^(bot|run|stop|restart|live|logfile|update|files|del|bak):\d+$"))
 async def bot_action(c, state: FSMContext):
@@ -801,7 +838,8 @@ async def bot_action(c, state: FSMContext):
     uid = c.from_user.id
     b = one('SELECT * FROM bots WHERE id=? AND user_id=?', (int(bid), uid))
     if not b or not b['path']:
-        return await c.answer("Bot not found.", show_alert=True)
+        return await say(c, "❌ Yeh bot ab record mein nahi hai. Code dobara upload karein.",
+                         KB([B("📁 My Bots", "mybots"), B("🤖 Create Bot", "build")], BACK))
     back = KB([B("🔙 Back", f"bot:{bid}")])
     if act == 'del':
         delete_bot(b)
@@ -812,24 +850,22 @@ async def bot_action(c, state: FSMContext):
         return await say(c, "🔄 Naya <code>.py</code>, <code>.js</code> ya <code>.zip</code> bhejein.\n<i>File ki copy admin ko bhi jaati hai.</i>",
                          KB([B("❌ Cancel", f"bot:{bid}")]))
     if act == 'files':
-        names = "\n".join(E(n) for _, n in bot_files(b)[:40])
-        return await say(c, f"🗂 <b>FILES</b>\n<pre>{names}</pre>", back)
+        names = "\n".join(f"📄 {E(n[-60:])}" for _, n in bot_files(b)[:14])
+        more = len(bot_files(b)) - 14
+        return await say(c, f"🗂 <b>FILES</b>\n\n{names}" + (f"\n…aur {more} files (Backup mein sab milengi)" if more > 0 else ""), back)
     if act == 'live':
         await use_tapped(c)
         await c.answer("Live logs: 30 sec")
         await state.update_data(live=bid)
         for _ in range(10):
-            await show(uid, f"⚡ <b>Live Logs</b>\n<pre>{E(log_tail(b))}</pre>", back)
+            await show(uid, f"⚡ <b>Live Logs</b>\n<blockquote>{E(log_tail(b))}</blockquote>", back)
             await asyncio.sleep(3)
             if (await state.get_data()).get('live') != bid:
                 break
         return
     if act == 'logfile':
-        f = Path(b['path']).parent / 'bot.log'
-        if not f.exists() or not f.stat().st_size:
-            return await c.answer("Log file abhi khali hai.", show_alert=True)
-        await c.answer()
-        return await bot.send_document(uid, FSInputFile(f))
+        return await say(c, f"📄 <b>Log</b>\n<blockquote>{E(log_tail(b))}</blockquote>",
+                         KB([B("🔄 Refresh", f"logfile:{bid}")], [B("🔙 Back", f"bot:{bid}")]))
     await use_tapped(c)
     await c.answer()
     note = ''
@@ -867,14 +903,20 @@ async def premium_menu(c, state: FSMContext):
 async def buy(c, state: FSMContext):
     x = one('SELECT * FROM plans WHERE id=?', (int(c.data[4:]),))
     qr = setting('qr')
+    if not qr and (BASE_DIR / 'qr.jpg').exists():
+        qr = FSInputFile(BASE_DIR / 'qr.jpg')  # restart ke baad bhi rehta hai
     if not x or not qr:
-        return await c.answer("Payment is not available right now. Please contact support.", show_alert=True)
+        return await say(c, "❌ Payment abhi available nahi hai (QR ya plan set nahi hai). Support se baat karein.",
+                         KB([B("📞 Support", "support")], BACK))
     note = setting('pay_text', 'Scan the QR code, pay the exact amount, then tap Verify Payment.')
     await say(c, f"💳 <b>{E(x['name'])}</b>\nAmount: <b>₹{x['price']}</b> | {x['days']} Days\n\n{E(note)}",
               KB([B("✅ Verify Payment", f"verify:{x['id']}")], [B("❌ Cancel", "cancel")]), photo=qr)
 
 @dp.callback_query(F.data == "cancel")
 async def cancel(c, state: FSMContext):
+    if c.message.photo:
+        set_setting(f'dash:{c.from_user.id}', '0')
+        await remove(c.from_user.id, c.message.message_id)
     await premium_menu(c, state)
 
 @dp.callback_query(F.data.startswith("verify:"))
